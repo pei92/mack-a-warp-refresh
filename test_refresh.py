@@ -1,0 +1,149 @@
+"""Offline tests. No real credentials, WARP registrations or service operations."""
+import base64
+import json
+from pathlib import Path
+import tempfile
+import types
+import unittest
+from unittest.mock import Mock
+from argparse import Namespace
+
+source = Path(__file__).with_name('warp-refresh.sh').read_text(encoding='utf8')
+code = source.split("<<'PYTHON'\n")[1].split('\nPYTHON\n')[0]
+
+
+def fixture():
+    m = types.ModuleType('refresh')
+    exec(compile(code, 'warp-refresh.sh', 'exec'), m.__dict__)
+    return m
+
+
+def reg(v):
+    key = base64.b64encode(bytes([v]) * 32).decode()
+    pub = base64.b64encode(bytes([v+1]) * 32).decode()
+    return (f'private_key: {key}\npublic_key: {pub}\nreserved: [ 1, 2, 3 ]\n'
+            f'v6: 2606:4700:110::{v}\n').encode()
+
+
+def docs(m, version=1):
+    x = {'outbounds': [{'tag': m.TAGS['xray'], 'protocol': 'wireguard',
+                        'settings': {'address': ['2606:4700:110::1/128'], 'mtu': 1280,
+                                     'peers': [{'endpoint': '192.0.2.1:2408',
+                                                'allowedIPs': ['::/0', '0.0.0.0/0']}]}}]}
+    s = {'endpoints': [{'tag': m.TAGS['sing-box'], 'type': 'wireguard',
+                        'address': ['2606:4700:110::1/128'],
+                        'peers': [{'address': '192.0.2.1', 'port': 2408,
+                                   'allowed_ips': ['::/0', '0.0.0.0/0']}]}]}
+    keys = m.registration(reg(version))
+    return m.patch(x, 'xray', keys), m.patch(s, 'sing-box', keys)
+
+
+class TestRefresh(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        m = self.m = fixture()
+        m.ROOT = Path(temp.name).resolve()
+        m.STATE = m.ROOT/'state'
+        m.STATE.mkdir()
+        x, s = docs(m)
+        self.cores = list(m.FILES)
+        combined = dict(s, route={'rules': [{'domain_suffix': ['google.com'],
+                                              'outbound': m.TAGS['sing-box']}]})
+        for path, raw in {m.XR: m.data(x), m.SB: m.data(s), m.MERGED: m.data(combined),
+                          m.REG: reg(1)}.items():
+            (m.ROOT/path).parent.mkdir(parents=True, exist_ok=True)
+            (m.ROOT/path).write_bytes(raw)
+        for exe in ['warp/warp-reg', 'xray/xray', 'sing-box/sing-box']:
+            (m.ROOT/exe).touch()
+            (m.ROOT/exe).chmod(0o700)
+        m.run = Mock(return_value=reg(3))
+        m.restart = Mock()
+        m.check_config = Mock()
+        m.active = Mock()
+        self.old = m.snapshot(self.cores)
+        self.args = Namespace(attempts=1, force=False, check=False)
+
+    def simulate(self, *results):
+        self.m.probe = Mock(side_effect=[(r, ip) for r, ip in results for _ in self.cores])
+        return self.m.refresh(self.args)
+
+    def test_success_and_restore(self):
+        m = self.m
+        self.assertEqual(self.simulate(('hk','a'), ('ok','b'), ('ok','b')), 0)
+        new = m.snapshot(self.cores)
+        self.assertEqual(json.loads(new[m.MERGED])['route'], json.loads(self.old[m.MERGED])['route'])
+        for key, doc in zip([m.XR, m.SB], docs(m, 3)):
+            self.assertEqual(json.loads(new[key]), doc)
+        m.rollback(True)
+        self.assertEqual(m.snapshot(self.cores), self.old)
+
+    def test_no_changes(self):
+        m = self.m
+        self.assertEqual(self.simulate(('ok','a')), 0)
+        self.args.check = True
+        self.assertEqual(self.simulate(('hk','a')), 2)
+        m.run.assert_not_called()
+        self.assertEqual(m.snapshot(self.cores), self.old)
+
+    def test_reject(self):
+        for outcomes in [[('hk','a'), ('ok','a')], [('hk','a'), ('hk','b')],
+                         [('limited','a')], [('unknown','a')]]:
+            with self.assertRaises(self.m.Error):
+                self.simulate(*outcomes)
+            self.assertEqual(self.m.snapshot(self.cores), self.old)
+            self.m.restart.assert_not_called()
+
+    def test_restart_failure(self):
+        m = self.m
+        m.restart.side_effect = [m.Error('restart failed'), None]
+        with self.assertRaises(m.Error):
+            self.simulate(('hk','a'), ('ok','b'))
+        self.assertEqual(m.snapshot(self.cores), self.old)
+        self.assertEqual(m.restart.call_count, 2)
+
+    def test_retry(self):
+        self.args.attempts = 2
+        self.m.time = Mock()
+        self.assertEqual(self.simulate(('hk','a'), ('hk','b'), ('ok','c'), ('ok','c')), 0)
+        self.assertEqual(self.m.run.call_count, 2)
+
+    def test_force(self):
+        self.args.force = True
+        self.assertEqual(self.simulate(('ok','a'), ('ok','b'), ('ok','b')), 0)
+        self.m.restart.assert_called_once()
+
+    def test_manual_rollback_protects_edits(self):
+        m = self.m
+        self.simulate(('hk','a'), ('ok','b'), ('ok','b'))
+        (m.ROOT/m.MERGED).write_bytes(b'{}')
+        with self.assertRaises(m.Error):
+            m.rollback(True)
+        self.assertEqual((m.ROOT/m.MERGED).read_bytes(), b'{}')
+
+    def test_failed_recheck(self):
+        with self.assertRaises(self.m.Error):
+            self.simulate(('hk','a'), ('ok','b'), ('hk','b'))
+        self.assertEqual(self.m.snapshot(self.cores), self.old)
+
+    def test_shared_ipv4(self):
+        m = self.m
+        (m.ROOT/str(m.XR).replace('IPv6','IPv4')).touch()
+        with self.assertRaises(m.Error):
+            self.simulate(('hk','a'))
+        m.run.assert_not_called()
+
+    def test_invalid(self):
+        with self.assertRaises(self.m.Error):
+            self.m.registration(b'bad response')
+
+    def test_redirect(self):
+        v = self.m.verdict
+        self.assertEqual(v(302,'https://www.google.com.hk/url?pref=hkredirect',b''), 'hk')
+        self.assertEqual(v(302,'https://consent.google.com/',b''), 'unknown')
+        self.assertEqual(v(429,'',b''), 'limited')
+        self.assertEqual(v(200,'',b'<html>ok</html>'), 'ok')
+
+
+if __name__ == '__main__':
+    unittest.main()
