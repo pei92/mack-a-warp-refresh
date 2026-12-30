@@ -68,6 +68,29 @@ class TestRefresh(unittest.TestCase):
         self.m.probe = Mock(side_effect=[(r, ip) for r, ip in results for _ in self.cores])
         return self.m.refresh(self.args)
 
+    def test_address_formats(self):
+        m = self.m
+        keys = m.registration(reg(3))
+        for core, doc in zip(('xray', 'sing-box'), docs(m)):
+            n = m.node(doc, core)
+            w = n.get('settings', n)
+            old = w['address'][0]
+            v4 = '172.16.0.2/32'
+            for addresses, expected in [(old, [keys[2]]), ([v4, old], [v4, keys[2]]),
+                                        ([old, v4], [keys[2], v4])]:
+                w['address'] = addresses
+                new = m.node(m.patch(doc, core, keys), core)
+                self.assertEqual(new.get('settings', new)['address'], expected)
+                self.assertEqual(w['address'], addresses)
+            for addresses in [[], [v4], [old, old], ['invalid']]:
+                w['address'] = addresses
+                with self.assertRaises(m.Error):
+                    m.patch(doc, core, keys)
+            w['address'] = [old]
+            w['peers'] *= 2
+            with self.assertRaisesRegex(m.Error, '2 个'):
+                m.patch(doc, core, keys)
+
     def test_success_and_restore(self):
         m = self.m
         self.assertEqual(self.simulate(('hk','a'), ('ok','b'), ('ok','b')), 0)

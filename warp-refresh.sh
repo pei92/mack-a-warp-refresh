@@ -76,8 +76,21 @@ def node(doc, core):
     n = matches[0]
     require(n.get('protocol' if x else 'type') == 'wireguard', '出站类型不匹配')
     w = n['settings'] if x else n
-    require(len(w['peers']) == 1 and len(w['address']) == 1 and
-            ipaddress.ip_interface(w['address'][0]).version == 6, '只支持 mack-a 单对端 IPv6 配置')
+    peers = w.get('peers')
+    require(isinstance(peers, list), 'peers 应为数组')
+    require(len(peers) == 1, f'需要单个 WireGuard 对端，实际有 {len(peers)} 个')
+    require(isinstance(peers[0], dict), 'peers[0] 应为对象')
+    addresses = w.get('address')
+    if isinstance(addresses, str):
+        addresses = w['address'] = [addresses]
+    require(isinstance(addresses, list), 'address 应为地址或地址数组')
+    try:
+        versions = [ipaddress.ip_interface(a).version for a in addresses if isinstance(a, str)]
+    except ValueError:
+        raise Error('address 中存在无效 IP 或前缀') from None
+    require(len(versions) == len(addresses), 'address 中存在非字符串地址')
+    v4, v6 = versions.count(4), versions.count(6)
+    require(v6 == 1 and v4 <= 1, f'需要一个 IPv6 地址，最多附带一个 IPv4 地址，实际 IPv6={v6}，IPv4={v4}')
     require(not w.get('system') and not w.get('kernelMode'), '不支持系统级 WireGuard 接口')
     return n
 
@@ -86,12 +99,13 @@ def patch(doc, core, keys):
     out = copy.deepcopy(doc)
     n = node(out, core)
     priv, pub, addr, reserved = keys
+    w = n['settings'] if core == 'xray' else n
+    w['address'] = [addr if ipaddress.ip_interface(a).version == 6 else a for a in w['address']]
     if core == 'xray':
-        w = n['settings']
-        w.update(secretKey=priv, address=[addr], reserved=reserved)
+        w.update(secretKey=priv, reserved=reserved)
         w['peers'][0]['publicKey'] = pub
     else:
-        n.update(private_key=priv, address=[addr])
+        n['private_key'] = priv
         n['peers'][0].update(public_key=pub, reserved=reserved)
     return out
 
@@ -344,7 +358,10 @@ def refresh(args):
     docs = {f: json.loads(raw) for f, raw in old.items() if f != REG}
     for c in cores:
         for name in FILES[c]:
-            node(docs[name], c)
+            try:
+                node(docs[name], c)
+            except Error as e:
+                raise Error(f'{ROOT/name}：{e}') from None
     seen = {}
     need = False
     for c in cores:
