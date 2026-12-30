@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# mack-a-warp-refresh 1.1.0
+# mack-a-warp-refresh 1.2.0
 # Keep the Python payload inside a complete function so truncated downloads fail closed.
 run_warp6() {
     command -v python3 >/dev/null || { echo '请安装 python3 (>=3.8)' >&2; return 1; }
@@ -244,22 +244,22 @@ def verdict(code, url, body):
 
 
 def google_check(port):
-    code, url, body = fetch(port, GOOGLE, '/')
+    code, url, body = fetch(port, GOOGLE, SEARCH)
     result = verdict(code, url, body)
-    stage = '首页'
-    if code == 200 and body.strip() and result != 'limited':
-        stage = '搜索页'
-        code, url, body = fetch(port, GOOGLE, SEARCH)
-        result = verdict(code, url, body)
-        if code == 200 and result != 'limited':
-            region = search_region(body)
-            if region:
-                return ('hk' if region in REFRESH_REGIONS else 'ok'), f'搜索页 HTTP 200 | IP 地区：{region}'
-            if b'/httpservice/retry/enablejs' in body or b'please enable javascript' in body.lower():
-                return 'unknown', '搜索页 HTTP 200 | Google 要求启用 JavaScript，无法确认 IP 地区'
+    stage = f'搜索页 HTTP {code}'
+    if 300 <= code < 400 and url:
+        dest = urlsplit(url)
+        target = (dest.hostname or GOOGLE) + (dest.path or '/')
+        stage += ' | 跳转至 ' + ascii(target[:160])[1:-1]
+    if code == 200 and result != 'limited':
+        region = search_region(body)
+        if region:
+            return ('hk' if region in REFRESH_REGIONS else 'ok'), f'{stage} | IP 地区：{region}'
+        if b'/httpservice/retry/enablejs' in body or b'please enable javascript' in body.lower():
+            return 'unknown', f'{stage} | Google 要求启用 JavaScript，无法确认 IP 地区'
     label = {'hk': '检测到香港/中国地区跳转', 'limited': '人机验证或限流',
              'unknown': '无法确认 IP 地区'}[result]
-    return result, f'{stage} HTTP {code} | {label}'
+    return result, f'{stage} | {label}'
 
 
 def probe(core, doc):
@@ -457,7 +457,10 @@ def refresh(args):
     for c in cores:
         result, ip = probe(c, docs[FILES[c][-1]])
         seen[c] = ip
-        require(result in ('ok', 'hk'), '无法确认 Google 地区，停止刷新')
+        if result == 'limited':
+            require(args.force, '当前出口遇到人机验证或限流，仅 --force 可尝试更换出口')
+        else:
+            require(result in ('ok', 'hk'), '无法确认 Google 地区，停止刷新')
         need |= result == 'hk'
     if args.check:
         return 2 if need else 0
@@ -481,8 +484,12 @@ def refresh(args):
                 candidate[name] = data(patch(docs[name], c, keys))
         good = True
         for c in cores:
-            result, ip = probe(c, json.loads(candidate[FILES[c][-1]]))
-            require(result in ('ok', 'hk'), '候选出口检测不确定，未写入')
+            try:
+                result, ip = probe(c, json.loads(candidate[FILES[c][-1]]))
+            except (Error, OSError) as e:
+                print(f'{c} 候选出口探测失败，跳过：{e}')
+                good = False
+                break
             if ip == seen[c]:
                 print(c + ' Trace 出口没有变化，跳过')
             good &= result == 'ok' and ip != seen[c]
@@ -498,7 +505,7 @@ def main():
     parser.add_argument('attempts', type=int, nargs='?', default=3, help='最多注册次数 1-10，默认 3')
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument('--check', action='store_true', help='仅检查')
-    modes.add_argument('--force', action='store_true', help='即使地区检测通过也尝试获取新出口')
+    modes.add_argument('--force', action='store_true', help='当前地区通过或遇到人机验证、限流时也尝试更换出口')
     modes.add_argument('--rollback', action='store_true', help='恢复最近一次备份或未完成的事务')
     args = parser.parse_args()
     require(sys.platform.startswith('linux') and sys.version_info >= (3, 8), '需要 Linux 和 Python 3.8+')

@@ -136,6 +136,39 @@ class TestRefresh(unittest.TestCase):
         self.assertEqual(self.simulate(('ok','a'), ('ok','b'), ('ok','b')), 0)
         self.m.restart.assert_called_once()
 
+    def test_force_limited(self):
+        self.args.force = True
+        self.args.attempts = 3
+        self.m.time = Mock()
+        self.assertEqual(self.simulate(('limited','a'), ('limited','b'), ('unknown','c'),
+                                       ('ok','d'), ('ok','d')), 0)
+        self.assertEqual(self.m.run.call_count, 3)
+        self.m.restart.assert_called_once()
+
+    def test_force_limits(self):
+        m = self.m
+        self.args.check = True
+        with self.assertRaises(m.Error):
+            self.simulate(('limited','a'))
+        self.args.check = False
+        self.args.force = True
+        with self.assertRaises(m.Error):
+            self.simulate(('unknown','a'))
+        m.run.assert_not_called()
+        with self.assertRaises(m.Error):
+            self.simulate(('limited','a'), ('limited','b'))
+        m.restart.assert_not_called()
+        self.assertEqual(m.snapshot(self.cores), self.old)
+
+    def test_candidate_tunnel_failure(self):
+        m = self.m
+        m.time = Mock()
+        self.args.attempts = 2
+        m.probe = Mock(side_effect=[('hk','a')] * len(self.cores) + [m.Error('隧道失败')] +
+                       [('ok','b')] * (2 * len(self.cores)))
+        self.assertEqual(m.refresh(self.args), 0)
+        self.assertEqual(m.run.call_count, 2)
+
     def test_manual_rollback_protects_edits(self):
         m = self.m
         self.simulate(('hk','a'), ('ok','b'), ('ok','b'))
@@ -181,20 +214,26 @@ class TestRefresh(unittest.TestCase):
                 ('', 'unknown')]:
             with self.subTest(footer=footer):
                 body = f'<main>中国 · 根据您的 IP 地址</main><div id="fbar">{footer}</div>'
-                m.fetch = Mock(side_effect=[(200, '', b'home'), (200, '', body.encode())])
+                m.fetch = Mock(return_value=(200, '', body.encode()))
                 self.assertEqual(m.google_check(123)[0], expected)
-                m.fetch.assert_called_with(123, m.GOOGLE, m.SEARCH)
+                m.fetch.assert_called_once_with(123, m.GOOGLE, m.SEARCH)
 
     def test_google_blocks(self):
         m = self.m
         m.fetch = Mock(return_value=(302, 'https://www.google.cn/', b''))
         self.assertEqual(m.google_check(123)[0], 'hk')
-        m.fetch.assert_called_once_with(123, m.GOOGLE, '/')
+        m.fetch.assert_called_once_with(123, m.GOOGLE, m.SEARCH)
+        m.fetch = Mock(return_value=(302, '/sorry/index?continue=secret#token', b''))
+        result, label = m.google_check(123)
+        self.assertEqual(result, 'limited')
+        self.assertIn('www.google.com/sorry/index', label)
+        self.assertNotIn('secret', label)
+        self.assertNotIn('token', label)
         for response, expected in [((429, '', b''), 'limited'),
                                    ((200, '', b'<form id="captcha-form">'), 'limited'),
                                    ((200, '', b'Enable JavaScript'), 'unknown'),
                                    ((302, 'https://consent.google.com/', b''), 'unknown')]:
-            m.fetch = Mock(side_effect=[(200, '', b'home'), response])
+            m.fetch = Mock(return_value=response)
             self.assertEqual(m.google_check(123)[0], expected)
 
 
