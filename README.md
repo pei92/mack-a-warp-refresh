@@ -20,7 +20,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/pei92/mack-a-warp-refresh/ma
 bash <(curl -fsSL https://raw.githubusercontent.com/pei92/mack-a-warp-refresh/main/warp-refresh.sh)
 ```
 
-仅在检测到 Google 首页跳转到香港或中国域名、或重定向包含 `hkredirect` 时尝试新注册。默认最多 3 次。通过后会自动写入配置并重启相关核心，**现有节点连接可能短暂中断**。不需要卸载原分流。
+Google 搜索页显示 IP 地区为中国大陆或香港，或检测到对应地区跳转时，脚本会尝试新注册。默认最多 3 次。通过后会自动写入配置并重启相关核心，**现有节点连接可能短暂中断**。不需要卸载原分流。
 
 指定最多 5 次（允许 1 至 10 次）：
 
@@ -30,7 +30,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/pei92/mack-a-warp-refresh/ma
 
 ### 主动更换出口
 
-当前请求返回 200 时仍想尝试其他出口，可以指定 `--force`。同样要求新 Trace IPv6 与当前地址不同且 Google 检测通过。超时、验证码、限流、未确认 WARP 等情况仍会停止。
+当前地区检测通过后仍想尝试其他出口，可以指定 `--force`。同样要求新 Trace IPv6 与当前地址不同且 Google 检测通过。超时、验证码、限流、无法确认地区或 WARP 等情况仍会停止。
 
 ```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/pei92/mack-a-warp-refresh/main/warp-refresh.sh) --force 3
@@ -55,18 +55,20 @@ bash <(curl -fsSL https://raw.githubusercontent.com/pei92/mack-a-warp-refresh/ma
 ## 检测原理与结果
 
 1. 读取现有 WireGuard 出站，独立启动相同的代理核心。临时配置只保留被测出口。通过 SOCKS5 发送 IPv6 目标地址，保留域名用于 TLS 证书校验。
-2. 请求 [Cloudflare Trace](https://www.cloudflare.com/cdn-cgi/trace)，要求 `warp=on` 或 `warp=plus`，并且 `ip` 为 IPv6。随后请求 Google 首页，不跟随重定向。
+2. 请求 [Cloudflare Trace](https://www.cloudflare.com/cdn-cgi/trace)，要求 `warp=on` 或 `warp=plus`，并且 `ip` 为 IPv6。随后通过同一临时代理请求 Google 首页，首页正常时搜索 `weather`（`hl=zh-CN&pws=0`），不跟随重定向。只读取静态 HTML 页脚，要求有 IP 定位说明和唯一可识别的地区。脚本不运行 JavaScript，不读取浏览器登录信息。
 3. 需要刷新时，运行 mack-a 已安装的 `warp-reg`。新注册先在临时核心上验证。原出口地址未变化或仍有地区跳转时跳过该候选。所有候选都未通过则不修改线上配置。每次尝试可能产生新的远端设备注册，请避免高频执行。
 4. 写入前备份，逐个文件原子替换，校验核心配置并重启服务。再次读取配置并用临时代理复测。写入、重启或复测失败时尝试自动回滚。异常断电等情况请使用 `--rollback`。
 
 | 检测结果 | 含义与动作 |
 | --- | --- |
-| Google HTTP 200 且正文非空、无已知验证特征 | 本次首页请求未发现地区跳转 |
+| 搜索页 IP 地区为中国大陆或香港 | 可尝试换出口 |
+| 搜索页 IP 地区明确为其他已识别地区 | 地区检测通过 |
+| HTTP 200 但缺少 IP 地区、地区冲突或需要 JavaScript | 无法确认，停止操作 |
 | 3xx 且包含 hkredirect，或跳至 google.com.hk / google.cn | 检测到地区跳转，可尝试换出口 |
 | HTTP 429、/sorry/ 或已知验证页面 | 风控或限流，停止操作 |
 | 其他重定向、DNS、TLS、隧道或 Trace 异常 | 无法确认，停止操作 |
 
-退出码：`0` 表示完成或无需刷新，`2` 表示仅检测时发现地区跳转，`1` 表示运行失败或未找到符合条件的出口。命令行参数错误也可能由 argparse 返回 2。
+退出码：`0` 表示完成或无需刷新，`2` 表示仅检测时发现中国大陆、香港或对应地区跳转，`1` 表示运行失败或未找到符合条件的出口。命令行参数错误也可能由 argparse 返回 2。
 
 **检测边界**：Trace 显示的是 Cloudflare 看到的地址。Google 看到的地址可能不同。HTTP 200 无法保证搜索地区、Gemini 可用性或账号归属。临时代理直接使用指定出口，不能证明真实客户端流量命中了分流规则。刷新后请连接节点，在无痕窗口访问 Google，并在 mack-a 日志中确认命中 `wireguard_out_IPv6` 或 `wireguard_endpoints_IPv6`。
 

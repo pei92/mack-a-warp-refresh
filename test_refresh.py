@@ -111,7 +111,7 @@ class TestRefresh(unittest.TestCase):
 
     def test_reject(self):
         for outcomes in [[('hk','a'), ('ok','a')], [('hk','a'), ('hk','b')],
-                         [('limited','a')], [('unknown','a')]]:
+                         [('limited','a')], [('unknown','a')], [('hk','a'), ('unknown','b')]]:
             with self.assertRaises(self.m.Error):
                 self.simulate(*outcomes)
             self.assertEqual(self.m.snapshot(self.cores), self.old)
@@ -165,7 +165,37 @@ class TestRefresh(unittest.TestCase):
         self.assertEqual(v(302,'https://www.google.com.hk/url?pref=hkredirect',b''), 'hk')
         self.assertEqual(v(302,'https://consent.google.com/',b''), 'unknown')
         self.assertEqual(v(429,'',b''), 'limited')
-        self.assertEqual(v(200,'',b'<html>ok</html>'), 'ok')
+        self.assertEqual(v(200,'',b'<html>ok</html>'), 'unknown')
+
+    def test_google_search(self):
+        m = self.m
+        for footer, expected in [
+                ('中国 · 根据您的 IP 地址', 'hk'),
+                ('<span>中国香港特别行政区</span><b>根据您的 IP 地址</b>', 'hk'),
+                ('<div>美国</div><span>加州</span>根据您的&nbsp;<b>IP</b> 地址', 'ok'),
+                ('<div>Japan</div>From your IP address', 'ok'),
+                ('<div>美国</div>根据您的设备位置', 'unknown'),
+                ('<div>美国</div><div>中国</div>根据您的 IP 地址', 'unknown'),
+                ('未知地区 · 根据您的 IP 地址', 'unknown'),
+                ('<script>中国 · 根据您的 IP 地址</script>', 'unknown'),
+                ('', 'unknown')]:
+            with self.subTest(footer=footer):
+                body = f'<main>中国 · 根据您的 IP 地址</main><div id="fbar">{footer}</div>'
+                m.fetch = Mock(side_effect=[(200, '', b'home'), (200, '', body.encode())])
+                self.assertEqual(m.google_check(123)[0], expected)
+                m.fetch.assert_called_with(123, m.GOOGLE, m.SEARCH)
+
+    def test_google_blocks(self):
+        m = self.m
+        m.fetch = Mock(return_value=(302, 'https://www.google.cn/', b''))
+        self.assertEqual(m.google_check(123)[0], 'hk')
+        m.fetch.assert_called_once_with(123, m.GOOGLE, '/')
+        for response, expected in [((429, '', b''), 'limited'),
+                                   ((200, '', b'<form id="captcha-form">'), 'limited'),
+                                   ((200, '', b'Enable JavaScript'), 'unknown'),
+                                   ((302, 'https://consent.google.com/', b''), 'unknown')]:
+            m.fetch = Mock(side_effect=[(200, '', b'home'), response])
+            self.assertEqual(m.google_check(123)[0], expected)
 
 
 if __name__ == '__main__':

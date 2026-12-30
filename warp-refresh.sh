@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# mack-a-warp-refresh 1.0.0
+# mack-a-warp-refresh 1.1.0
 # Keep the Python payload inside a complete function so truncated downloads fail closed.
 run_warp6() {
     command -v python3 >/dev/null || { echo '请安装 python3 (>=3.8)' >&2; return 1; }
@@ -9,6 +9,7 @@ import base64
 import copy
 import hashlib
 import http.client
+from html.parser import HTMLParser
 import ipaddress
 import json
 import os
@@ -32,6 +33,41 @@ FILES = {'xray': [XR], 'sing-box': [SB, MERGED]}
 TAGS = {'xray': 'wireguard_out_IPv6', 'sing-box': 'wireguard_endpoints_IPv6'}
 PENDING = 'pending'
 GOOGLE = 'www.google.com'
+SEARCH = '/search?q=weather&hl=zh-CN&pws=0'
+REFRESH_REGIONS = {'中国', '中国大陆', '中国内地', '香港', '中国香港', '香港特别行政区',
+                   '中国香港特别行政区', 'China', 'Hong Kong', 'Hong Kong SAR China'}
+# Simplified Chinese region names from Intl.DisplayNames, plus common short forms.
+OTHER_REGIONS = set("""
+阿森松岛 安道尔 阿拉伯联合酋长国 阿富汗 安提瓜和巴布达 安圭拉 阿尔巴尼亚 亚美尼亚 库拉索
+安哥拉 南极洲 阿根廷 美属萨摩亚 奥地利 澳大利亚 阿鲁巴 奥兰群岛 阿塞拜疆
+波斯尼亚和黑塞哥维那 巴巴多斯 孟加拉国 比利时 布基纳法索 保加利亚 巴林 布隆迪 贝宁
+圣巴泰勒米 百慕大 文莱 玻利维亚 荷属加勒比区 巴西 巴哈马 不丹 缅甸 布韦岛 博茨瓦纳
+白俄罗斯 伯利兹 加拿大 科科斯（基林）群岛 刚果（金） 中非共和国 刚果（布） 瑞士 科特迪瓦
+库克群岛 智利 喀麦隆 哥伦比亚 克利珀顿岛 萨克岛 哥斯达黎加 塞尔维亚 古巴 佛得角 圣诞岛
+塞浦路斯 捷克 德国 迪戈加西亚岛 吉布提 丹麦 多米尼克 多米尼加共和国 阿尔及利亚
+休达及梅利利亚 厄瓜多尔 爱沙尼亚 埃及 西撒哈拉 厄立特里亚 西班牙 埃塞俄比亚 芬兰 斐济
+福克兰群岛 密克罗尼西亚 法罗群岛 法国 加蓬 英国 格林纳达 格鲁吉亚 法属圭亚那 根西岛
+加纳 直布罗陀 格陵兰 冈比亚 几内亚 瓜德罗普 赤道几内亚 希腊 南乔治亚和南桑威奇群岛
+危地马拉 关岛 几内亚比绍 圭亚那 赫德岛和麦克唐纳群岛 洪都拉斯 克罗地亚 海地 匈牙利
+加纳利群岛 印度尼西亚 爱尔兰 以色列 马恩岛 印度 英属印度洋领地 伊拉克 伊朗 冰岛 意大利
+泽西岛 牙买加 约旦 日本 肯尼亚 吉尔吉斯斯坦 柬埔寨 基里巴斯 科摩罗 圣基茨和尼维斯 朝鲜
+韩国 科威特 开曼群岛 哈萨克斯坦 老挝 黎巴嫩 圣卢西亚 列支敦士登 斯里兰卡 利比里亚
+莱索托 立陶宛 卢森堡 拉脱维亚 利比亚 摩洛哥 摩纳哥 摩尔多瓦 黑山 法属圣马丁 马达加斯加
+马绍尔群岛 北马其顿 马里 蒙古 中国澳门特别行政区 北马里亚纳群岛 马提尼克 毛里塔尼亚
+蒙特塞拉特 马耳他 毛里求斯 马尔代夫 马拉维 墨西哥 马来西亚 莫桑比克 纳米比亚
+新喀里多尼亚 尼日尔 诺福克岛 尼日利亚 瓦努阿图 尼加拉瓜 荷兰 挪威 尼泊尔 瑙鲁 纽埃
+新西兰 阿曼 巴拿马 秘鲁 法属波利尼西亚 巴布亚新几内亚 菲律宾 巴基斯坦 波兰
+圣皮埃尔和密克隆群岛 皮特凯恩群岛 波多黎各 巴勒斯坦领土 葡萄牙 帕劳 巴拉圭 卡塔尔
+大洋洲边远群岛 留尼汪 津巴布韦 罗马尼亚 俄罗斯 卢旺达 沙特阿拉伯 所罗门群岛 塞舌尔 苏丹
+瑞典 新加坡 圣赫勒拿 斯洛文尼亚 斯瓦尔巴和扬马延 斯洛伐克 塞拉利昂 圣马力诺 塞内加尔
+索马里 苏里南 南苏丹 圣多美和普林西比 萨尔瓦多 荷属圣马丁 叙利亚 斯威士兰
+特里斯坦-达库尼亚群岛 特克斯和凯科斯群岛 乍得 法属南部领地 多哥 泰国 塔吉克斯坦 托克劳
+东帝汶 土库曼斯坦 突尼斯 汤加 土耳其 特立尼达和多巴哥 图瓦卢 台湾 坦桑尼亚 乌克兰
+乌干达 美国本土外小岛屿 美国 乌拉圭 乌兹别克斯坦 梵蒂冈 圣文森特和格林纳丁斯 越南
+委内瑞拉 英属维尔京群岛 美属维尔京群岛 瓦利斯和富图纳 萨摩亚 科索沃 也门 马约特 南非
+赞比亚
+阿联酋 澳门 中国澳门 中国台湾
+""".split()) | {'United States', 'United Kingdom', 'Japan', 'Singapore', 'Taiwan', 'Canada'}
 TRACE = 'www.cloudflare.com'
 
 
@@ -150,23 +186,80 @@ def fetch(port, host, path):
                                  'Accept: */*\r\nConnection: close\r\n\r\n' % (path, host)).encode())
                     response = http.client.HTTPResponse(tls)
                     response.begin()
-                    return response.status, response.getheader('Location', ''), response.read(65536)
+                    limit = 4 * 1024 * 1024 if path == SEARCH else 65536
+                    body = response.read(limit + 1)
+                    require(len(body) <= limit, '响应过大')
+                    return response.status, response.getheader('Location', ''), body
         except (Error, OSError, http.client.HTTPException):
             continue
     raise Error(host + ' IPv6 请求失败，检查 AAAA、UDP 隧道与 TLS')
 
 
+class SearchFooter(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.stack = []
+        self.parts = []
+
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        if (self.stack or tag == 'footer' or a.get('role') == 'contentinfo' or
+                a.get('id') in ('foot', 'footer', 'fbar', 'sfooter')):
+            if tag not in ('br', 'img', 'input', 'hr', 'link', 'meta', 'wbr', 'source'):
+                self.stack.append(tag)
+
+    def handle_endtag(self, tag):
+        if self.stack and self.stack[-1] == tag:
+            self.stack.pop()
+
+    def handle_data(self, data):
+        if self.stack and not any(t in self.stack for t in ('script', 'style', 'noscript', 'template')):
+            text = ' '.join(data.split())
+            if text:
+                self.parts.append(text)
+
+
+def search_region(body):
+    footer = SearchFooter()
+    footer.feed(body.decode('utf-8', 'replace'))
+    footer.close()
+    text = ''.join(footer.parts).lower().replace(' ', '')
+    if not any(s in text for s in ('根据您的ip地址', '根据你的ip地址', '来自您的ip地址',
+                                   'fromyouripaddress', 'basedonyouripaddress')):
+        return None
+    regions = {part.split('·')[0].strip() for part in footer.parts}
+    matches = regions & (REFRESH_REGIONS | OTHER_REGIONS)
+    return matches.pop() if len(matches) == 1 else None
+
+
 def verdict(code, url, body):
     dest = urlsplit(url.lower())
-    if code == 429 or '/sorry/' in dest.path or b'/sorry/index' in body:
+    if code == 429 or '/sorry/' in dest.path or b'/sorry/index' in body or b'id="captcha-form"' in body:
         return 'limited'
     if 300 <= code < 400 and ('hkredirect' in url.lower() or
             any(dest.hostname == h or (dest.hostname or '').endswith('.' + h)
                 for h in ('google.com.hk', 'google.cn'))):
         return 'hk'
-    if code == 200 and body.strip():
-        return 'ok'
     return 'unknown'
+
+
+def google_check(port):
+    code, url, body = fetch(port, GOOGLE, '/')
+    result = verdict(code, url, body)
+    stage = '首页'
+    if code == 200 and body.strip() and result != 'limited':
+        stage = '搜索页'
+        code, url, body = fetch(port, GOOGLE, SEARCH)
+        result = verdict(code, url, body)
+        if code == 200 and result != 'limited':
+            region = search_region(body)
+            if region:
+                return ('hk' if region in REFRESH_REGIONS else 'ok'), f'搜索页 HTTP 200 | IP 地区：{region}'
+            if b'/httpservice/retry/enablejs' in body or b'please enable javascript' in body.lower():
+                return 'unknown', '搜索页 HTTP 200 | Google 要求启用 JavaScript，无法确认 IP 地区'
+    label = {'hk': '检测到香港/中国地区跳转', 'limited': '人机验证或限流',
+             'unknown': '无法确认 IP 地区'}[result]
+    return result, f'{stage} HTTP {code} | {label}'
 
 
 def probe(core, doc):
@@ -194,12 +287,9 @@ def probe(core, doc):
                         ipaddress.ip_address(values.get('ip', '0.0.0.0')).version == 6,
                         '未确认 WARP IPv6，停止')
                 ip = values['ip']
-                code, url, body = fetch(port, GOOGLE, '/')
-                result = verdict(code, url, body)
-                label = {'ok': '未发现地区跳转', 'hk': '检测到香港/中国地区跳转',
-                         'limited': '人机验证或限流', 'unknown': '结果不确定'}[result]
+                result, label = google_check(port)
                 require(proc.poll() is None, '临时核心异常退出')
-                print(f'{core} | Trace IPv6 {ip} | Google HTTP {code} | {label}', flush=True)
+                print(f'{core} | Trace IPv6 {ip} | Google {label}', flush=True)
                 return result, ip
             finally:
                 if proc.poll() is None:
@@ -367,7 +457,7 @@ def refresh(args):
     for c in cores:
         result, ip = probe(c, docs[FILES[c][-1]])
         seen[c] = ip
-        require(result in ('ok', 'hk'), '非地区跳转或结果不确定，停止刷新')
+        require(result in ('ok', 'hk'), '无法确认 Google 地区，停止刷新')
         need |= result == 'hk'
     if args.check:
         return 2 if need else 0
@@ -408,7 +498,7 @@ def main():
     parser.add_argument('attempts', type=int, nargs='?', default=3, help='最多注册次数 1-10，默认 3')
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument('--check', action='store_true', help='仅检查')
-    modes.add_argument('--force', action='store_true', help='即使未出现地区跳转也尝试获取新出口')
+    modes.add_argument('--force', action='store_true', help='即使地区检测通过也尝试获取新出口')
     modes.add_argument('--rollback', action='store_true', help='恢复最近一次备份或未完成的事务')
     args = parser.parse_args()
     require(sys.platform.startswith('linux') and sys.version_info >= (3, 8), '需要 Linux 和 Python 3.8+')
